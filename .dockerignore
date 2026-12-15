@@ -1,0 +1,9 @@
+# The image is built from the manifest, the build script and the sources only. Everything else,
+# above all the multi-gigabyte target directory, stays out of the build context.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!build-helpers.sh
+!prebuilt-helpers
+!src

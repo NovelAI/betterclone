@@ -1,0 +1,263 @@
+name: brclone
+
+on:
+  push:
+    branches: ["**"]
+    # A tag like v0.1.0 also publishes a GitHub release with brclone attached.
+    tags: ["v*"]
+
+env:
+  # The toolchain the project is built and tested with; the Dockerfile uses the same.
+  RUST_VERSION: "1.96.0"
+
+jobs:
+  # The helpers that brclone installs on Mac hosts, built with Apple's own tools.
+  # The tests run here too, which is what says the macOS half of src/platform.rs
+  # still works.
+  macos-helpers:
+    name: Build the macOS helpers
+    runs-on: macos-26
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          # The runner is Apple silicon; this adds the target for Intel Macs.
+          targets: x86_64-apple-darwin
+
+      # Without S3: nothing in it is specific to macOS, and it is most of the build.
+      # A run of brclone that hangs fails its test after 180 s with what it was
+      # waiting for (tests/common/mod.rs); the time limits on the test steps are
+      # for anything else that might, which would otherwise hold the job for hours.
+      - name: Run tests
+        timeout-minutes: 15
+        run: cargo test --locked --no-default-features
+
+      - name: Build the helpers
+        run: |
+          for arch in aarch64 x86_64; do
+            RUSTFLAGS="-C strip=symbols" cargo build --release --locked \
+              --no-default-features --target "$arch-apple-darwin"
+            cp "target/$arch-apple-darwin/release/brclone" "prebuilt-helpers/brclone-helper-$arch-darwin"
+          done
+          # Apple silicon refuses to run a program whose signature is not valid.
+          codesign -v prebuilt-helpers/brclone-helper-aarch64-darwin
+          prebuilt-helpers/brclone-helper-aarch64-darwin --version
+          # The Intel helper can only be tried here through Rosetta.
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            prebuilt-helpers/brclone-helper-x86_64-darwin --version
+          else
+            echo "::warning::no Rosetta on this runner: the Intel Mac helper was built but not run"
+          fi
+
+      - name: Upload the helpers
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-helpers
+          path: prebuilt-helpers/brclone-helper-*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Formatting, lint and the tests, on Linux. This runs alongside the macOS job, and
+  # the image is built only when both have passed.
+  test:
+    name: Test
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      # Downloaded crates and compiled dependencies, kept from one run to the next.
+      # Without it every run compiles the AWS SDK twice, for the lint and the tests.
+      - name: Restore the Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      # tests/ssh_real.rs starts its own sshd on the loopback interface.
+      - name: Install an SSH server and client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server openssh-client
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        timeout-minutes: 15
+        run: cargo test --locked
+
+      # In the step above these tests skip themselves where no sshd can be started.
+      # Here that is a failure, so they cannot quietly stop running.
+      - name: Run tests over a real SSH server
+        timeout-minutes: 10
+        env:
+          BRCLONE_REQUIRE_REAL_SSH: "1"
+        run: cargo test --locked --test ssh_real
+
+      # tests/s3_local.rs starts versitygw, an S3 server, in a container (podman,
+      # which the runner has). The same: a skip here is a failure.
+      - name: Run tests against a real S3 server
+        timeout-minutes: 10
+        env:
+          BRCLONE_REQUIRE_LOCAL_S3: "1"
+        run: cargo test --locked --test s3_local
+
+  brclone:
+    name: Build and publish
+    runs-on: ubuntu-26.04
+    needs: [macos-helpers, test]
+    permissions:
+      # Write, for creating the release when a version tag is pushed.
+      contents: write
+      packages: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Where the Docker build looks for the helpers it does not build itself.
+      - name: Download the macOS helpers
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-helpers
+          path: prebuilt-helpers
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The image is named after the repository it is built in, in lower case as
+      # the registry requires: ghcr.io/<owner>/<repository>:<short commit>. A
+      # version tag also publishes it under the version, e.g. :v0.2.1.
+      - name: Set the image name
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "SHORT_SHA=${GITHUB_SHA:0:7}" >> $GITHUB_ENV
+          echo "IMAGE=$repo:${GITHUB_SHA:0:7}" >> $GITHUB_ENV
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "TAGS=$repo:${GITHUB_SHA:0:7},$repo:${GITHUB_REF_NAME}" >> $GITHUB_ENV
+          else
+            echo "TAGS=$repo:${GITHUB_SHA:0:7}" >> $GITHUB_ENV
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Built into the runner's Docker first, so that it can be tried before it is
+      # published. The push below reuses this build. The Linux helpers and brclone
+      # are compiled inside this build and nowhere else; the cache holds the layer
+      # with the compiled dependencies, so that normally only brclone itself is
+      # compiled.
+      - name: Build Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.IMAGE }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Check the image
+        run: |
+          docker run --rm "$IMAGE" brclone --version
+          # The image carries a helper for every kind of host.
+          for platform in "Linux x86_64" "Linux aarch64" "Darwin arm64" "Darwin x86_64"; do
+            docker run --rm "$IMAGE" brclone --version | grep -q "$platform"
+          done
+          docker run --rm "$IMAGE" ssh -V
+          docker run --rm "$IMAGE" bash -c '
+            set -e
+            mkdir -p /tmp/a/sub
+            echo hello > /tmp/a/sub/file
+            ln -s sub/file /tmp/a/link
+            brclone copy /tmp/a /tmp/b
+            brclone check /tmp/a /tmp/b
+            cmp /tmp/a/sub/file /tmp/b/sub/file
+            test "$(readlink /tmp/b/link)" = sub/file
+          '
+
+      # An ssh host with a different C library and no brclone on it, which is where
+      # a brclone that only brought itself could not start.
+      - name: Check the image against an Alpine host over SSH
+        run: tests/alpine-remote.sh "$IMAGE"
+
+      # The same against an arm64 host, which this runner emulates. It is the only
+      # place the arm64 helper is ever run before it is published.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      # Alpine 3.24, not the newest: the sshd of Alpine 3.25 (OpenSSH 10.6) drops
+      # every login under emulation, where it cannot set up its seccomp sandbox.
+      - name: Check the image against an arm64 Alpine host over SSH
+        env:
+          ALPINE_PLATFORM: linux/arm64
+          ALPINE_IMAGE: alpine:3.24
+        run: tests/alpine-remote.sh "$IMAGE"
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ env.TAGS }}
+          cache-from: type=gha
+
+      # The same brclone as a file to download: the one in the image, with the four
+      # helpers inside it. Packed with tar so that it stays executable.
+      - name: Take brclone out of the image
+        run: |
+          container="$(docker create "$IMAGE")"
+          docker cp "$container:/usr/local/bin/brclone" brclone
+          docker rm "$container"
+          ./brclone --version
+          tar czf "brclone-${SHORT_SHA}-linux-x86_64.tar.gz" brclone
+
+      - name: Upload brclone
+        uses: actions/upload-artifact@v4
+        with:
+          name: brclone-${{ env.SHORT_SHA }}-linux-x86_64
+          path: brclone-${{ env.SHORT_SHA }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+      # Only for a version tag: the same file, under the version's name, with its
+      # SHA-256 next to it. The tag has to be the version the program reports, so
+      # that a release can never carry a brclone that calls itself something else.
+      - name: Publish a GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          reported="v$(./brclone --version | head -n 1 | cut -d' ' -f2)"
+          if [ "$reported" != "$tag" ]; then
+            echo "::error::the tag is $tag but this brclone reports $reported; change the version in Cargo.toml or the tag"
+            exit 1
+          fi
+          file="brclone-${tag}-linux-x86_64.tar.gz"
+          cp "brclone-${SHORT_SHA}-linux-x86_64.tar.gz" "$file"
+          sha256sum "$file" > "$file.sha256"
+          gh release create "$tag" "$file" "$file.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "brclone $tag"
