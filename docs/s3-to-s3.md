@@ -125,7 +125,8 @@ What to expect while it runs:
   even when both sides are the same store. Run it close to both stores; you pay for
   the traffic out of the source.
 - Nothing is stored on local disk. Memory: at most (`--transfers` + 4) ×
-  `--s3-part-size` MiB of object data at once, 192 MiB with the defaults.
+  `--s3-part-size` MiB of object data at once; with the defaults on an 8-core
+  machine, 192 MiB.
 - Without a terminal (a container log, a pipe), a progress line is printed every
   30 seconds (`--stats 5m` changes that, `--stats 0` turns it off).
 - If it seems stuck, send it `SIGUSR1` (`kill -USR1 <pid>`): it prints what every
@@ -141,7 +142,7 @@ Useful options:
 
 | Option | Effect |
 |---|---|
-| `--transfers N` | Objects copied at once (default 8). More helps with many small objects. |
+| `--transfers N` | Objects copied at once (default: the number of CPU cores, between 4 and 16). More helps with many small objects. |
 | `--checkers N` | Prefixes listed at once (default 8). |
 | `--s3-part-size MIB` | Size of the parts of large uploads (default 16, minimum 5). Raised automatically for very large objects. |
 | `--retries N` | Extra attempts for an object that failed a check or an I/O error (default 3). |

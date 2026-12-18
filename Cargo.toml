@@ -2,8 +2,12 @@
 name = "brclone"
 version = "0.2.1"
 edition = "2024"
+description = "Copy files between local disks, SSH servers and S3, and know that every file made it"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/NovelAI/betterclone"
+readme = "README.md"
+keywords = ["copy", "backup", "rsync", "s3", "ssh"]
+categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 aws-config = { version = "1.13.3", optional = true }

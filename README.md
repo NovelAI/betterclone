@@ -625,7 +625,7 @@ need:
 ### CI and releases
 
 [`.github/workflows/brclone.yaml`](.github/workflows/brclone.yaml) runs on every
-push to any branch:
+push to any branch, and on pull requests from forks (steps 1 and 2 only):
 
 1. **On a macOS runner:** the tests without S3, and a build of the two macOS
    helpers.

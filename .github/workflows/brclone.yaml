@@ -5,6 +5,9 @@ on:
     branches: ["**"]
     # A tag like v0.1.0 also publishes a GitHub release with brclone attached.
     tags: ["v*"]
+  # Pull requests from forks, whose pushes do not run here. They get the tests
+  # only: the job that publishes runs for pushes to this repository alone.
+  pull_request:
 
 env:
   # The toolchain the project is built and tested with; the Dockerfile uses the same.
@@ -16,6 +19,8 @@ jobs:
   # still works.
   macos-helpers:
     name: Build the macOS helpers
+    # A pull request from a branch of this repository was already tested by its push.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: macos-26
     permissions:
       contents: read
@@ -68,6 +73,7 @@ jobs:
   # the image is built only when both have passed.
   test:
     name: Test
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -123,6 +129,7 @@ jobs:
     name: Build and publish
     runs-on: ubuntu-26.04
     needs: [macos-helpers, test]
+    if: github.event_name == 'push'
     permissions:
       # Write, for creating the release when a version tag is pushed.
       contents: write
